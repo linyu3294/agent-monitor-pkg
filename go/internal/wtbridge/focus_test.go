@@ -9,6 +9,23 @@ import (
 
 // The device string is interpolated into an AppleScript, so anything that
 // is not a plain pty path must be refused before it reaches osascript.
+func TestCloseITermTTYRejectsAnythingButATTY(t *testing.T) {
+	bad := []string{
+		"",
+		"ttys001",
+		"/dev/ttys001\"; do shell script \"echo pwned",
+		"/dev/tty; echo",
+		"/dev/../etc/passwd",
+		"/dev/ttys001 ",
+		"not-a-device",
+	}
+	for _, device := range bad {
+		if err := CloseITermTTY(device); err == nil {
+			t.Fatalf("CloseITermTTY(%q) accepted an unsafe device", device)
+		}
+	}
+}
+
 func TestFocusITermTTYRejectsAnythingButATTY(t *testing.T) {
 	bad := []string{
 		"",
@@ -77,5 +94,9 @@ func TestTTYForPIDFindsAPty(t *testing.T) {
 	got := TTYForPID(child)
 	if !strings.HasPrefix(got, "/dev/tty") {
 		t.Fatalf("TTYForPID(%d) = %q, want a /dev/tty device", child, got)
+	}
+	tty, ok := SessionTTY(child)
+	if !ok || tty != got {
+		t.Fatalf("SessionTTY(%d) = %q, %v, want %q", child, tty, ok, got)
 	}
 }

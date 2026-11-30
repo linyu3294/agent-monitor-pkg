@@ -7,9 +7,9 @@ depends_on:
 
 # agent-monitor
 
-Single-pane TUI plus a tmux-hosted worktree-manager pane that stacks every active agent session as a card — Cursor, Claude Code, and Codewhale. Fully read-only — polls filesystem mtimes and tails the last few KB of transcript JSONL. Never opens a transcript in full, never touches the agent runtime, never blocks on I/O.
+Single-pane TUI that stacks every active agent session as a card — Cursor, Claude Code, and Codewhale — plus a usage/account summary for all three. Read-only on agent runtime: polls filesystem mtimes, tails the last few KB of transcript JSONL, and reads each CLI's own local status commands. Never opens a transcript in full, never touches agent state, never blocks on I/O.
 
-The dashboard itself is a Go binary at `bin/agent-monitor-darwin-<arch>`. The bash launcher (`am`) handles tmux session lifecycle, the wt-manager pane, and the `follow`/`resume` overrides.
+The dashboard itself is a Go binary at `bin/agent-monitor-darwin-<arch>`. The bash launcher (`am`) handles the tmux session lifecycle and the `list` / `usage` / `follow` / `resume` subcommands.
 
 ## When to use
 
@@ -28,20 +28,20 @@ Trigger on phrases like:
 am          # or `~/.claude/skills/agent-monitor-pkg/am` if not on PATH
 ```
 
-If a tmux session named `agent-monitor` already exists, `am` attaches to it. Otherwise it spawns one: top pane is the Go dashboard, bottom pane is a `cursor-agent --yolo` agent constrained to only invoke the `wt` CLI (the worktrees-manager agent).
+If a tmux session named `agent-monitor` already exists, `am` attaches to it. Otherwise it spawns one holding a single pane: the Go dashboard. The tmux split that used to host a worktree-manager agent is gone; the bottom of the dashboard now carries the usage/account strip.
 
 ## Architecture
 
 ```
 am (bash launcher)
-  ├─ tmux session 'agent-monitor'
-  │   ├─ pane 0.0: bin/agent-monitor (Go binary, the dashboard)
-  │   └─ pane 0.1: cursor-agent --yolo (the wt-manager)
-  ├─ am follow <id>   → respawns pane 0.1 as a live JSONL tail (Cursor / Claude Code)
-  ├─ am resume <id>   → respawns pane 0.1 resuming that session (agent auto-detected)
-  ├─ am rebuild       → go build → bin/agent-monitor-darwin-<arch>
-  ├─ am restart       → respawn pane 0.0 only
-  └─ am update        → git pull + rebuild + restart
+  └─ tmux session 'agent-monitor'
+      └─ the Go dashboard (one pane, full window)
+  am usage            → plan · tokens · cost per CLI (local data only)
+  am follow <id>      → live-tail that transcript in this terminal
+  am resume <id>      → resume that session in this terminal (agent auto-detected)
+  am rebuild          → go build → bin/agent-monitor-darwin-<arch>
+  am restart          → bounce the dashboard
+  am update           → git pull + rebuild + restart
 ```
 
 ## Hotkeys
@@ -58,9 +58,9 @@ Press `?` for the full help modal grouped by category. Hotkeys only fire when th
 |---|---|---|
 | Navigation | `j`/`k`/`↓`/`↑` | next / previous |
 | | `g`/`G` | first / last |
-| | `Enter` | focus selected card in the wt-manager pane |
 | Multi-agent | `f` | follow (live transcript tail in iTerm; Cursor and Claude Code transcripts — on a Codewhale card the dashboard points you at `a`) |
 | | `a` | resume in new iTerm tab (live-process gate prevents duplicate cards; uses `cursor-agent --resume`, `claude --resume`, or `codewhale resume` to match the card's source) |
+| | `u` | usage & accounts — plan · tokens · cost for all three CLIs (local data only) |
 | | `y` | copy chat id to clipboard |
 | | `t` | focus the agent's iTerm tab (pid → pty → tab; tab labels are set by each CLI, so this is how you find one) |
 | | `o` | open worktree in Cursor |
@@ -74,19 +74,30 @@ Press `?` for the full help modal grouped by category. Hotkeys only fire when th
 | | `q` / `D` | detach tmux |
 | | `Q` | kill agent-monitor tmux session |
 | | `?` | help modal |
-| Pane switching | `F2` / `F3` | top / bottom pane (macOS: needs Fn+F2 or "F-keys as standard") |
-| | `C-Up` / `C-Down` | top / bottom pane (recommended fallback — works in every terminal) |
-| | `M-Tab` / `M-Shift-Tab` | cycle next / previous (needs iTerm: Option = Esc+; tmux key name is `M-BTab`) |
-| | `M-1` / `M-2` | top / bottom pane (needs iTerm: Option = Esc+) |
-| | `M-Up` / `M-Down` | top / bottom pane (needs iTerm: Option = Esc+) |
-| | `prefix F2` / `prefix F3` | top / bottom pane via tmux prefix (always works) |
-| | `prefix Tab` / `prefix BTab` | cycle next / previous via tmux prefix |
 
-All pane-switching bindings live in a session-scoped `agent-monitor-root` key table, so they never leak to other tmux sessions.
 
 ### Card model
 
 Each worktree gets exactly one card (the most-recent agent for that worktree wins; older chats on the same worktree are hidden). Worktree cards are pinned — they always surface regardless of `AM_IDLE_THRESHOLD_MIN`, since the worktree itself is the unit of interest. Worktrees with no chat at all get a `(no session)` stub card, hidden by default; press `e` to show them (the header shows how many are hidden). Primary-checkout sessions surface as individual cards and age out at the idle threshold; `r` kills+drops them.
+
+## Usage & accounts
+
+The strip above the footer (`u` for detail) is an account and consumption
+summary for all three CLIs. It reports the account, the plan, and what was
+consumed in the window (`AM_USAGE_DAYS`, default 7):
+
+- **Codewhale** — provider key in use, plus `codewhale metrics` tokens and a
+  provider-reported `$`. It bills **per token** on a bring-your-own key.
+- **Claude Code** — account and plan from `claude auth status`; token volume
+  summed from each transcript's `message.usage`, windowed on record timestamps.
+  **Flat rate**, so the bill does not move with tokens.
+- **Cursor** — tier and account from `cursor-agent about`; token usage is
+  **not exposed** by the CLI or its transcripts, and the panel says so.
+
+Every number is local: a CLI's own read-only status command or its transcript
+store. No credential is read and no provider API is called, which is why
+remaining quota and reset times are absent — they live only behind provider
+endpoints. `am usage` prints the same data without the TUI.
 
 ## State classification (the bug fix)
 

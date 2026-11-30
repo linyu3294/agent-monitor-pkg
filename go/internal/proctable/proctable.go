@@ -28,6 +28,7 @@ package proctable
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -38,9 +39,8 @@ import (
 // Process represents one live user-facing agent process (Cursor,
 // Codewhale, or Claude Code).
 type Process struct {
-	PID       int
-	State     byte // ps stat letter: 'R' running, 'S' sleeping, 'T' stopped
-	WtManager bool // true if argv contains "agent-monitor wt-manager"
+	PID   int
+	State byte // ps stat letter: 'R' running, 'S' sleeping, 'T' stopped
 }
 
 // Table maps chat id (UUID string) → Process.
@@ -73,7 +73,6 @@ type agentProc struct {
 	pid       int
 	state     byte
 	started   time.Time
-	wtManager bool
 	codewhale bool
 	claude    bool
 }
@@ -196,8 +195,7 @@ func (t *Table) Refresh() {
 		if !looksLikeCursorAgent(cmd) {
 			continue
 		}
-		isWtm := bytes.Contains(cmd, []byte("agent-monitor wt-manager"))
-		procs = append(procs, agentProc{pid: pid, state: state, started: started, wtManager: isWtm})
+		procs = append(procs, agentProc{pid: pid, state: state, started: started})
 	}
 
 	if len(procs) == 0 {
@@ -306,11 +304,7 @@ func (t *Table) bindFromLsof(lsofOut []byte, pidIndex map[int]agentProc) {
 		if chatID == "" {
 			continue
 		}
-		t.byChat[chatID] = Process{
-			PID:       pid,
-			State:     proc.state,
-			WtManager: proc.wtManager,
-		}
+		t.byChat[chatID] = Process{PID: pid, State: proc.state}
 	}
 }
 
@@ -358,16 +352,6 @@ func (t *Table) IsPaused(chatID string) bool {
 		return false
 	}
 	return p.State == 'T'
-}
-
-// IsWtManager reports whether the chat is bound to the dashboard's own
-// wt-manager pane.
-func (t *Table) IsWtManager(chatID string) bool {
-	p, ok := t.byChat[chatID]
-	if !ok {
-		return false
-	}
-	return p.WtManager
 }
 
 // PID returns the user-facing cursor-agent PID for a chat, or 0 if dead.
@@ -439,6 +423,59 @@ func KillPID(pid int) error {
 	}
 	_ = syscall.Kill(pid, syscall.SIGCONT)
 	return syscall.Kill(pid, syscall.SIGTERM)
+}
+
+// ReleaseSession ends the process holding a session open, and the rest of
+// its terminal's process group. A stopped process keeps the session lease
+// until it exits, which is why attach says the agent is already open.
+func ReleaseSession(pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("no live agent process for this card")
+	}
+	_ = syscall.Kill(pid, syscall.SIGCONT)
+	if pgid, err := syscall.Getpgid(pid); err == nil && pgid > 1 {
+		self, serr := syscall.Getpgid(os.Getpid())
+		if serr != nil || pgid != self {
+			_ = syscall.Kill(-pgid, syscall.SIGCONT)
+			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		}
+	}
+	err := syscall.Kill(pid, syscall.SIGKILL)
+	if err == syscall.ESRCH {
+		return nil
+	}
+	return err
+}
+
+// WaitUntilGone polls until pid is no longer executing. Zombies still
+// answer kill(pid, 0), but they have already dropped the session lease.
+func WaitUntilGone(pid int, timeout time.Duration) {
+	if pid <= 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !ProcessAlive(pid) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// ProcessAlive reports whether pid is still executing. Zombies and
+// missing pids are not alive: both have dropped their open files.
+// A scan can stay stale while dashboard auto-refresh is paused, so the
+// attach key checks this rather than trusting the last snapshot.
+func ProcessAlive(pid int) bool {
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false
+	}
+	stat := strings.TrimSpace(string(out))
+	if stat == "" || stat[0] == 'Z' {
+		return false
+	}
+	return true
 }
 
 // HardKill sends SIGKILL.

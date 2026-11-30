@@ -11,6 +11,7 @@ package wtbridge
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Bridge wraps a discovered `wt` binary path. Call New() to create one;
@@ -610,6 +612,90 @@ return "not-found"`, device)
 	return nil
 }
 
+// CloseITermTTY closes the iTerm tab whose session is attached to device.
+// Pause uses it so a stopped agent does not stay on screen as an open tab.
+func CloseITermTTY(device string) error {
+	if !ttyDeviceRe.MatchString(device) {
+		return fmt.Errorf("not a terminal device: %q", device)
+	}
+	script := fmt.Sprintf(`tell application "iTerm"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        if tty of s is "%s" then
+          close t
+          return "closed"
+        end if
+      end repeat
+    end repeat
+  end repeat
+end tell
+return "not-found"`, device)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "osascript", "-e", script).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s", firstLine(strings.TrimSpace(string(out))))
+	}
+	if strings.TrimSpace(string(out)) != "closed" {
+		return fmt.Errorf("no iTerm tab is attached to %s", device)
+	}
+	return nil
+}
+
+// SessionTTY returns the controlling terminal of pid, or of the nearest
+// ancestor that still has one. ok is false only when ps cannot be read.
+func SessionTTY(pid int) (tty string, ok bool) {
+	if pid <= 0 {
+		return "", true
+	}
+	seen := map[int]struct{}{}
+	for pid > 1 {
+		if _, dup := seen[pid]; dup {
+			break
+		}
+		seen[pid] = struct{}{}
+		tty, ppid, found, err := procTTYAndParent(pid)
+		if err != nil {
+			return "", false
+		}
+		if found {
+			return tty, true
+		}
+		if ppid <= 1 || ppid == pid {
+			break
+		}
+		pid = ppid
+	}
+	return "", true
+}
+
+func procTTYAndParent(pid int) (tty string, ppid int, found bool, err error) {
+	out, err := exec.Command("ps", "-o", "ppid=,tty=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return "", 0, false, err
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return "", 0, false, nil
+	}
+	ppid, _ = strconv.Atoi(fields[0])
+	if len(fields) < 2 {
+		return "", ppid, false, nil
+	}
+	raw := fields[1]
+	if raw == "" || raw == "??" || raw == "-" || raw == "?" {
+		return "", ppid, false, nil
+	}
+	if !strings.HasPrefix(raw, "/dev/") {
+		raw = "/dev/" + raw
+	}
+	if !ttyDeviceRe.MatchString(raw) {
+		return "", ppid, false, nil
+	}
+	return raw, ppid, true, nil
+}
+
 func openITermLine(cwd, before, cmd string) error {
 	full := launchLine(cwd, before, cmd)
 	asLine := strings.ReplaceAll(full, `\`, `\\`)
@@ -626,7 +712,17 @@ func openITermLine(cwd, before, cmd string) error {
     tell current session of newTab to write text "%s"
   end if
 end tell`, asLine, asLine)
-	return exec.Command("osascript", "-e", script).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "osascript", "-e", script).CombinedOutput()
+	if err != nil {
+		msg := firstLine(strings.TrimSpace(string(out)))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	return nil
 }
 
 func shellQuote(s string) string {
