@@ -56,9 +56,9 @@ func Classify(s session.Session, p View) session.State {
 		return session.StatePaused
 	}
 	if !p.IsLive(s.ID) {
-		// Dead process trumps everything: can't be ACTIVE/THINKING if
-		// nothing is running.
-		return session.StateIdle
+		// Nothing is running and no tab is attached. That is paused.
+		// Idle means the tab is still open and the agent is not thinking.
+		return session.StatePaused
 	}
 	now := time.Now().Unix()
 	delta := now - s.Mtime

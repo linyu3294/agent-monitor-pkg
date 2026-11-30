@@ -9,6 +9,7 @@ import (
 
 	"github.com/agent-monitor/agent-monitor/internal/scanner"
 	"github.com/agent-monitor/agent-monitor/internal/session"
+	"github.com/agent-monitor/agent-monitor/internal/usage"
 	"github.com/agent-monitor/agent-monitor/internal/wtbridge"
 )
 
@@ -101,6 +102,8 @@ func (m *model) View() string {
 	switch m.state {
 	case stateHelp:
 		return m.viewHelp()
+	case stateUsage:
+		return m.viewUsage()
 	case stateNewWt:
 		return m.viewNewWt()
 	}
@@ -109,6 +112,11 @@ func (m *model) View() string {
 
 func (m *model) viewList() string {
 	var b strings.Builder
+
+	// The account/consumption strip is computed first: its height is
+	// chrome the card viewport must reserve, or the last card is pushed
+	// off the bottom.
+	strip := m.usageStrip()
 
 	// Header. 2-col left + 2-col right margin so the title and timestamp
 	// line up with the card content (cards render with a 2-col selmark
@@ -153,9 +161,10 @@ func (m *model) viewList() string {
 		}
 
 		// Chrome rows reserved outside the card area: header (1) +
-		// header rule (1) + blank-before-footer (1) + footer (1) = 4.
+		// header rule (1) + blank-before-footer (1) + footer (1) = 4,
+		// plus the usage strip, which is always visible.
 		// The confirm bar adds 1-2 more lines when active.
-		chromeH := 4
+		chromeH := 4 + len(strip)
 		if m.confirm.title != "" {
 			chromeH++
 			if m.confirm.subtitle != "" {
@@ -208,6 +217,14 @@ func (m *model) viewList() string {
 		} else {
 			b.WriteString("\n")
 		}
+	}
+
+	// Usage / account strip. It sits where the wt-manager pane used to be:
+	// the bottom of the window, but showing what each CLI costs instead of
+	// hosting an agent.
+	for _, line := range strip {
+		b.WriteString(line)
+		b.WriteString("\n")
 	}
 
 	// Confirm bar.
@@ -399,9 +416,9 @@ func agoString(mtime int64) string {
 }
 
 func (m *model) renderFooter() string {
-	full := "[j/k] move  [f] follow  [a] attach  [t] tab  [n] new  [i] ide  [x] pause-agent  [r] remove  [?] help"
-	mid := "[j/k] move  [f] follow  [a] attach  [t] tab  [n] new  [?] help"
-	short := "[j/k] move  [f] follow  [a] attach  [n] new  [i] ide"
+	full := "[j/k] move  [f] follow  [a] attach  [t] tab  [n] new  [i] ide  [u] usage  [x] pause-agent  [r] remove  [?] help"
+	mid := "[j/k] move  [a] attach  [t] tab  [n] new  [u] usage  [?] help"
+	short := "[j/k] move  [a] attach  [n] new  [u] usage"
 	rhs := fmt.Sprintf("%d sessions", len(m.sessions))
 
 	// Match the card content's 2-col left margin (cards render with
@@ -427,15 +444,18 @@ func (m *model) viewHelp() string {
 Navigation
   j/↓  k/↑        next / previous card
   g / G            first / last card
-  Enter            focus card in wt-manager
 
 Multi-agent
   f    follow (live transcript tail)
-  a    resume in new iTerm tab
+  a    attach a paused agent in a new iTerm tab
   y    copy chat id to clipboard
   t    focus the agent's iTerm tab
   o    open in Cursor
   i    open nvim + Diffview (worktree only)
+
+Usage & accounts
+  u    plan · tokens · cost for all three CLIs
+       local data only — no credentials read, no provider API called
 
 Worktree lifecycle
   n    new worktree (repo / branch / base / agent / approval / net / before / prompt)
@@ -447,7 +467,7 @@ Worktree lifecycle
   s    sync (rebase onto base)
 
 Agent control
-  x    pause / resume (SIGSTOP / SIGCONT)
+  x    pause: stop the agent and close its iTerm tab
 
 Dashboard
   p    pause / resume auto-refresh
@@ -455,12 +475,6 @@ Dashboard
   q/D  detach tmux
   Q    kill session
   ?    this help
-
-Pane switching (tmux, session-scoped)
-  C-Up / C-Down     top / bottom (recommended)
-  F2 / F3           top / bottom (macOS: Fn+F2)
-  M-1 / M-2         top / bottom (Option=Esc+)
-  prefix Tab/BTab   cycle panes (always works)
 
 Press any key to close.`
 	return m.centerInModal(styleHelpBody.Render(body))
@@ -634,6 +648,181 @@ func (m *model) viewNetworkField() string {
 		styled = styleConfirm.Render(value)
 	}
 	return styleDim.Render("‹") + " " + styled + " " + styleDim.Render("›") + hint
+}
+
+// usageNameW and usagePlanW are the two fixed columns in the usage strip.
+const (
+	usageNameW = 10
+	usagePlanW = 22
+)
+
+// usageStrip renders the compact account/consumption summary shown above the
+// footer.
+//
+// It takes the place the wt-manager pane used to occupy — the bottom of the
+// window — but answers "what am I spending, on which account, and how does each
+// CLI bill" instead of hosting an agent nobody used. The header stays visible on
+// a short terminal even when the per-agent rows are dropped, so the feature
+// stays discoverable.
+func (m *model) usageStrip() []string {
+	if m.usageGatherer == nil {
+		return nil
+	}
+
+	header := "usage"
+	if m.usageReport.WindowDays > 0 {
+		header += fmt.Sprintf(" · %dd", m.usageReport.WindowDays)
+	}
+	switch {
+	case !m.usageAt.IsZero():
+		header += " · updated " + agoString(m.usageAt.Unix())
+	case m.usageBusy:
+		header += " · measuring…"
+	}
+	if m.usageErr != "" {
+		header += " · " + m.usageErr
+	}
+	header += "   [u] details"
+	if m.width > 4 {
+		header = truncateRunes(header, m.width-4)
+	}
+	lines := []string{"  " + styleFooter.Render(header)}
+
+	// Four strip rows on a 15-row terminal would leave no card viewport at all.
+	if m.height > 0 && m.height < 18 {
+		return lines
+	}
+	if len(m.usageReport.Agents) == 0 {
+		if m.usageBusy {
+			lines = append(lines, "  "+styleDim.Render("measuring each CLI…"))
+		}
+		return lines
+	}
+
+	for _, a := range m.usageReport.Agents {
+		avail := 60
+		if m.width > 0 {
+			avail = m.width - 2 - usageNameW - usagePlanW - 4
+			if avail < 16 {
+				avail = 16
+			}
+		}
+		name := padRight(truncateRunes(a.Label(), usageNameW), usageNameW)
+		plan := padRight(truncateRunes(a.PlanLabel(), usagePlanW), usagePlanW)
+		head := truncateRunes(a.Headline(), avail)
+		lines = append(lines, "  "+styleAgent.Render(name)+"  "+styleValue.Render(plan)+"  "+head)
+	}
+	return lines
+}
+
+// viewUsage is the detail screen behind `u`: per-CLI account, plan, billing
+// model, tokens and cost, plus the caveats that make the numbers honest.
+func (m *model) viewUsage() string {
+	contentW := m.modalContentWidth()
+
+	var b strings.Builder
+	b.WriteString(styleHelpTitle.Render("usage & accounts"))
+	b.WriteString("\n")
+	sub := "no measurement yet"
+	if m.usageReport.WindowDays > 0 {
+		sub = fmt.Sprintf("last %d days", m.usageReport.WindowDays)
+	}
+	if !m.usageAt.IsZero() {
+		sub += " · updated " + agoString(m.usageAt.Unix()) + " ago"
+	} else if m.usageBusy {
+		sub += " · measuring…"
+	}
+	b.WriteString(styleDim.Render(sub))
+	b.WriteString("\n")
+	b.WriteString(styleDim.Render("local data only · no credentials read · no provider API called"))
+	b.WriteString("\n")
+
+	if len(m.usageReport.Agents) == 0 {
+		b.WriteString("\n")
+		b.WriteString(styleDim.Render("collecting account and usage data…"))
+		b.WriteString("\n")
+	} else {
+		for _, a := range m.usageReport.Agents {
+			b.WriteString("\n")
+			b.WriteString(usageBlock(a, contentW))
+		}
+	}
+	b.WriteString("\n")
+	b.WriteString(styleDim.Render("any key closes · usage refreshes on its own timer"))
+	return m.centerInModal(b.String())
+}
+
+// usageBlock renders one agent's detail. Values are wrapped rather than
+// clipped so a long model list or note stays readable.
+func usageBlock(a usage.Agent, width int) string {
+	var b strings.Builder
+	b.WriteString(styleValueBold.Render(a.Label()))
+	b.WriteString(styleDim.Render("  ·  " + a.PlanLabel()))
+	b.WriteString("\n")
+
+	row := func(label, value string) {
+		label = padRight(label, 12)
+		lines := wrapPlain(value, width-16)
+		if len(lines) == 0 {
+			lines = []string{""}
+		}
+		b.WriteString("  " + styleLabel.Render(label) + " " + lines[0] + "\n")
+		for _, cont := range lines[1:] {
+			b.WriteString("  " + strings.Repeat(" ", 12) + " " + cont + "\n")
+		}
+	}
+
+	if a.Account != "" {
+		row("account", a.Account)
+	} else {
+		row("account", "(none reported)")
+	}
+	if a.Route != "" {
+		row("route", a.Route)
+	}
+	row("billing", a.Billing.String())
+	if a.Err != "" {
+		row("error", a.Err)
+	}
+
+	if a.UsageKnown {
+		row("tokens", fmt.Sprintf("%s in · %s out · %s cache read · %s cache write",
+			usage.HumanTokens(a.Tokens.Input), usage.HumanTokens(a.Tokens.Output),
+			usage.HumanTokens(a.Tokens.CacheRead), usage.HumanTokens(a.Tokens.CacheWrite)))
+		if a.Tokens.Reasoning > 0 {
+			row("reasoning", usage.HumanTokens(a.Tokens.Reasoning)+" (part of output)")
+		}
+		if a.CacheHitKnown {
+			row("cache hit", fmt.Sprintf("%.1f%%", a.CacheHitPct))
+		}
+		if a.CostKnown {
+			row("cost", usage.HumanCost(a.CostUSD)+"  (provider-reported)")
+		} else if a.Billing == usage.BillingAPIKey {
+			row("cost", "not quoted by the provider")
+		}
+	} else {
+		row("tokens", "not exposed by this CLI")
+	}
+	if a.Workspaces > 0 {
+		row("workspaces", fmt.Sprintf("%d", a.Workspaces))
+	}
+	if len(a.Models) > 0 {
+		parts := make([]string, 0, len(a.Models))
+		for _, mr := range a.Models {
+			p := mr.Name + " " + usage.HumanTokens(mr.Tokens.Total())
+			if mr.CostKnown {
+				p += " " + usage.HumanCost(mr.CostUSD)
+			}
+			parts = append(parts, p)
+		}
+		row("models", strings.Join(parts, " · "))
+	}
+	for _, note := range a.Notes {
+		for _, line := range wrapPlain("· "+note, width-2) {
+			b.WriteString("  " + styleDim.Render(line) + "\n")
+		}
+	}
+	return b.String()
 }
 
 // centerInModal wraps content in the neon-pink modal frame and centers

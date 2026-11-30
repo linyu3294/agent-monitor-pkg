@@ -4,7 +4,7 @@
 # Owns the tmux session lifecycle, the close-and-continue workflow, and
 # the Go-binary build/update commands. The dashboard itself lives in
 # the Go binary at $AM_HOME/bin/agent-monitor; this script just
-# orchestrates the tmux panes around it and forwards `list`, `follow`,
+# orchestrates the tmux session around it and forwards `list`, `usage`, `follow`,
 # and `resume` calls.
 
 set -euo pipefail
@@ -27,7 +27,6 @@ export AM_HOME
 
 AM_LIB="$AM_HOME/lib"
 AM_BIN_DIR="$AM_HOME/bin"
-AM_AGENT_PROMPT="$AM_LIB/agent-prompt.md"
 AM_FOLLOW="$AM_LIB/follow.sh"
 
 # Detect arch so we can pick (or build) the right binary. Releases ship
@@ -116,122 +115,41 @@ EOF
 build_session() {
   require_tmux
   require_binary
-  local bottom_cmd="$1"
 
   # Disable pane scrollback for this session so scrolling up doesn't
   # reveal every previous repaint. We flip the global setting, create
-  # the session (panes inherit 0), then restore the global value.
+  # the session (the pane inherits 0), then restore the global value.
   local prev_history_limit
   prev_history_limit="$(tmux show-option -gv history-limit 2>/dev/null || echo 2000)"
   tmux set-option -g history-limit 0 >/dev/null 2>&1 || true
 
+  # One pane, full window. The second pane used to host the wt-manager agent;
+  # the dashboard now carries the usage/accounts summary itself, so the split
+  # only shrank the card viewport.
   tmux new-session -d -s "$AM_TMUX_SESSION" -n monitor "$(supervisor_cmd)"
   tmux set-option -t "$AM_TMUX_SESSION" -g remain-on-exit on >/dev/null 2>&1 || true
-  tmux split-window -v -l 30% -t "$AM_TMUX_SESSION:0" "$bottom_cmd"
-  tmux select-pane -t "$AM_TMUX_SESSION:0.0"
 
   tmux set-option -g history-limit "$prev_history_limit" >/dev/null 2>&1 || true
 
-  install_session_keybindings
+  apply_session_style
 }
 
-# Register pane-switching shortcuts scoped to the agent-monitor session.
-# Other tmux sessions and the user's personal config stay untouched —
-# we use a private root-replacement key-table seeded with the default
-# mouse bindings.
+# Style the dashboard session.
 #
-# Why so many bindings: F-keys on macOS are owned by the OS by default
-# (brightness, mission-control, etc.), so F2/F3 only reach tmux when the
-# user has either pressed Fn+F2 or flipped "Use F1, F2, etc. keys as
-# standard function keys" in System Settings. We can't change the
-# user's keyboard pref from a script, so we ship a generous set of
-# alternatives that don't depend on F-keys.
-#
-# Tiers (any of these works to switch panes inside the agent-monitor
-# session — pick whichever your environment forwards cleanly):
-#
-#   F-keys (need macOS F-keys in standard mode):
-#     F2 → top pane (dashboard)
-#     F3 → bottom pane (wt-manager / follow / resume)
-#
-#   Option modifier (need iTerm: "Left Option = Esc+"):
-#     M-Tab  / M-BTab   → cycle next / previous
-#     M-1    / M-2      → top / bottom (Option-1 / Option-2)
-#     M-Up   / M-Down   → top / bottom (Option-arrows)
-#
-#   Ctrl + arrows (work in nearly every terminal — recommended fallback):
-#     C-Up   / C-Down   → top / bottom
-#
-#   With tmux prefix (always works regardless of terminal forwarding):
-#     prefix F2  / prefix F3
-#     prefix Tab / prefix BTab
-#     prefix Up  / prefix Down  (the tmux default — also still bound)
-#
-# `extended-keys on` ensures modifier-combined keys (Ctrl+Up etc.) reach
-# tmux unambiguously on terminals that support CSI u encoding (tmux 3.2+).
-install_session_keybindings() {
-  local tbl="agent-monitor-root"
-
-  tmux unbind-key -aq -T "$tbl" 2>/dev/null || true
-
-  local tmpf
-  tmpf="$(mktemp -t am-keys.XXXXXX)"
-  # shellcheck disable=SC2064
-  trap "rm -f '$tmpf'" RETURN
-  tmux list-keys -T root 2>/dev/null \
-    | sed "s/-T root /-T $tbl /" \
-    > "$tmpf"
-  if [[ -s "$tmpf" ]]; then
-    tmux source-file "$tmpf" 2>/dev/null || true
-  fi
-
-  # F-keys (legacy / default, may be intercepted by macOS).
-  tmux bind-key -T "$tbl" F2     select-pane -t :.0 2>/dev/null || true
-  tmux bind-key -T "$tbl" F3     select-pane -t :.1 2>/dev/null || true
-
-  # Option-modifier (iTerm: Option = Esc+).
-  tmux bind-key -T "$tbl" M-Tab  select-pane -t :.+ 2>/dev/null || true
-  tmux bind-key -T "$tbl" M-BTab select-pane -t :.- 2>/dev/null || true
-  tmux bind-key -T "$tbl" M-1    select-pane -t :.0 2>/dev/null || true
-  tmux bind-key -T "$tbl" M-2    select-pane -t :.1 2>/dev/null || true
-  tmux bind-key -T "$tbl" M-Up   select-pane -t :.0 2>/dev/null || true
-  tmux bind-key -T "$tbl" M-Down select-pane -t :.1 2>/dev/null || true
-
-  # Ctrl + arrows — works in iTerm, Terminal.app, Alacritty, kitty, etc.
-  # without any user-side configuration. The most reliable fallback.
-  tmux bind-key -T "$tbl" C-Up   select-pane -t :.0 2>/dev/null || true
-  tmux bind-key -T "$tbl" C-Down select-pane -t :.1 2>/dev/null || true
-
-  # Prefix-prefixed escape hatches — work even when the terminal swallows
-  # all the unprefixed bindings above.
-  tmux bind-key -T prefix F2     select-pane -t :.0 2>/dev/null || true
-  tmux bind-key -T prefix F3     select-pane -t :.1 2>/dev/null || true
-  tmux bind-key -T prefix Tab    select-pane -t :.+ 2>/dev/null || true
-  tmux bind-key -T prefix BTab   select-pane -t :.- 2>/dev/null || true
-
-  # Make modifier-combined keys (C-Up, M-Up, etc.) survive transport
-  # through the terminal cleanly. No-op on tmux <3.2.
-  tmux set-option -t "$AM_TMUX_SESSION" extended-keys on >/dev/null 2>&1 || true
-
-  tmux set-option -t "$AM_TMUX_SESSION" key-table "$tbl" >/dev/null 2>&1 || true
-
-  # Pane background — Dracula base (#282a36) so the mint green and
-  # purple accents pop. Scoped to this session only.
-  tmux set-option  -t "$AM_TMUX_SESSION" window-style        "bg=#282a36" >/dev/null 2>&1 || true
-  tmux set-option  -t "$AM_TMUX_SESSION" window-active-style  "bg=#282a36" >/dev/null 2>&1 || true
-
-  # Pane divider line — dim purple to blend with the card borders.
-  tmux set-option  -t "$AM_TMUX_SESSION" pane-border-style        "fg=#6272A4,bg=#282a36" >/dev/null 2>&1 || true
-  tmux set-option  -t "$AM_TMUX_SESSION" pane-active-border-style "fg=#BD93F9,bg=#282a36" >/dev/null 2>&1 || true
+# There is a single pane now. The session-scoped pane-switching key table this
+# block used to install existed only to move focus between the dashboard and the
+# wt-manager agent; with that agent gone it would bind keys to nothing. Only the
+# visual options remain.
+apply_session_style() {
+  # Pane background — Dracula base (#282a36) so the mint green and purple
+  # accents pop. Scoped to this session only.
+  tmux set-option  -t "$AM_TMUX_SESSION" window-style       "bg=#282a36" >/dev/null 2>&1 || true
+  tmux set-option  -t "$AM_TMUX_SESSION" window-active-style "bg=#282a36" >/dev/null 2>&1 || true
 
   # Status bar styling — dark bg with purple/mint accents.
   tmux set-option -t "$AM_TMUX_SESSION" status-style "bg=#282a36,fg=#BD93F9" >/dev/null 2>&1 || true
   tmux set-option -t "$AM_TMUX_SESSION" status-left-style "bg=#BD93F9,fg=#282a36,bold" >/dev/null 2>&1 || true
   tmux set-option -t "$AM_TMUX_SESSION" status-right-style "fg=#7FE3C4" >/dev/null 2>&1 || true
-}
-
-default_bottom_cmd() {
-  printf 'cursor-agent --yolo "$(cat %q)"' "$AM_AGENT_PROMPT"
 }
 
 attach_session() {
@@ -246,14 +164,13 @@ attach_session() {
 cmd_open() {
   require_tmux
   if session_exists; then
-    # Re-install bindings on every attach so users who upgrade `am` or
-    # tweak their tmux config pick up the fresh key table without having
-    # to `am kill && am`.
-    install_session_keybindings
+    # Re-apply styling on every attach so a `git pull` + upgrade lands the
+    # current theme without an `am kill && am` cycle.
+    apply_session_style
     attach_session
     return
   fi
-  build_session "$(default_bottom_cmd)"
+  build_session
   attach_session
 }
 
@@ -293,7 +210,7 @@ cmd_list() {
 # Find the JSONL transcript for a session id across both JSONL stores:
 # Cursor (${AM_PROJECTS_DIR:-~/.cursor/projects}/.../agent-transcripts/<id>/<id>.jsonl)
 # and Claude Code (~/.claude/projects/<project>/<id>.jsonl). Used by
-# `am follow` so the bottom pane can tail the file directly.
+# `am follow` so a foreground tail can read the file directly.
 find_transcript_for_id() {
   local id="$1" match=""
   match="$( { find "${AM_PROJECTS_DIR:-$HOME/.cursor/projects}" \
@@ -319,15 +236,13 @@ cmd_follow() {
   local transcript; transcript="$(find_transcript_for_id "$id")"
   [[ -n "$transcript" ]] || { echo "agent-monitor: no transcript found for id '$id'" >&2; exit 1; }
 
-  local bottom_cmd
-  bottom_cmd="bash -c 'source \"$AM_FOLLOW\"; follow_session \"$transcript\"'"
-
-  if session_exists; then
-    tmux respawn-pane -k -t "$AM_TMUX_SESSION:0.1" "$bottom_cmd"
-  else
-    build_session "$bottom_cmd"
-  fi
-  attach_session
+  # Tail in THIS terminal. It used to respawn the dashboard's bottom pane; that
+  # pane is gone, and a tail belongs in the foreground of whatever terminal asked
+  # for it. The dashboard's `f` hotkey opens a new iTerm tab that runs this, so
+  # the tail still gets its own window.
+  # shellcheck source=/dev/null
+  source "$AM_FOLLOW"
+  follow_session "$transcript"
 }
 
 cmd_resume() {
@@ -343,24 +258,32 @@ cmd_resume() {
   if [[ -z "$transcript" && -f "${AM_CODEWHALE_DIR:-$HOME/.codewhale/sessions}/$id.json" ]]; then
     resume_cmd="codewhale resume"
   fi
-  # Claude Code resolves --resume against the project it is started in, so
-  # the pane must start where the transcript says the session ran. Cursor
-  # looks the id up globally; the cd is harmless there.
+  # Claude Code resolves --resume against the project it is started in, so the
+  # shell must start where the transcript says the session ran. Cursor looks the
+  # id up globally; the cd is harmless there.
   if [[ -n "$transcript" ]]; then
     cwd="$(head -n 20 "$transcript" 2>/dev/null \
       | jq -r 'select(.cwd != null and .cwd != "") | .cwd' 2>/dev/null \
       | head -n 1)"
   fi
-  local bottom_cmd="$resume_cmd '$id'"
+  # Resume in THIS terminal. `cd` first because Claude Code resolves --resume
+  # against the directory it is started in; Cursor looks the id up globally, so
+  # the cd is harmless there. exec, not a subshell, so the agent owns the tty.
   if [[ -n "$cwd" && -d "$cwd" ]]; then
-    bottom_cmd="cd $(printf '%q' "$cwd") && $bottom_cmd"
+    cd "$cwd" || exit 1
   fi
-  if session_exists; then
-    tmux respawn-pane -k -t "$AM_TMUX_SESSION:0.1" "$bottom_cmd"
-  else
-    build_session "$bottom_cmd"
-  fi
-  attach_session
+  case "$resume_cmd" in
+    "claude --resume")   exec claude --resume "$id" ;;
+    "codewhale resume")  exec codewhale resume "$id" ;;
+    *)                   exec cursor-agent --resume "$id" ;;
+  esac
+}
+
+# Print the account/consumption summary without the TUI: plan, token volume and
+# cost per CLI, from local data only. The dashboard shows the same numbers.
+cmd_usage() {
+  require_binary
+  "$AM_BINARY" --usage
 }
 
 # Rebuild the Go binary from $AM_HOME/go. Useful after a `git pull` if
@@ -381,9 +304,7 @@ cmd_rebuild() {
   echo "agent-monitor: built $AM_BIN_DIR/$AM_BINARY_NAME"
 }
 
-# Bounce the dashboard pane only — leave the wt-manager pane (and any
-# follow/resume override) untouched. Used after `am rebuild` or after
-# editing source.
+# Bounce the dashboard. Used after `am rebuild` or after editing source.
 cmd_restart() {
   require_tmux
   session_exists || {
@@ -391,11 +312,11 @@ cmd_restart() {
     exit 1
   }
   tmux respawn-pane -k -t "$AM_TMUX_SESSION:0.0" "$(supervisor_cmd)"
-  # Refresh the key bindings too — `am restart` is the canonical "I just
-  # upgraded the launcher" command, and users expect new bindings to
-  # land without a full `am kill && am` cycle.
-  install_session_keybindings
-  echo "agent-monitor: restarted dashboard pane (wt-manager pane unchanged)"
+  # Re-apply styling too — `am restart` is the canonical "I just upgraded the
+  # launcher" command, and users expect a new theme to land without a full
+  # `am kill && am` cycle.
+  apply_session_style
+  echo "agent-monitor: restarted dashboard"
 }
 
 # Pull from origin and rebuild. Idempotent — safe to run on a clean tree.
@@ -404,7 +325,7 @@ cmd_update() {
     echo "agent-monitor: git is not installed" >&2
     exit 1
   fi
-  if [[ ! -d "$AM_HOME/.git" ]]; then
+  if [[ ! -e "$AM_HOME/.git" ]]; then
     echo "agent-monitor: $AM_HOME is not a git checkout (re-run install.sh from a clone instead)" >&2
     exit 1
   fi
@@ -429,11 +350,12 @@ Usage:
   am attach             attach an existing session (error if none)
   am detach             detach current tmux client (keeps dashboard running)
   am list               print active sessions + resume commands (no TUI)
-  am follow <chatId>    open dashboard with bottom pane live-tailing that session (Cursor / Claude)
-  am resume <chatId>    open dashboard with bottom pane resuming that session (agent auto-detected)
+  am usage              print plan · tokens · cost per CLI (local data only)
+  am follow <chatId>    live-tail a session's transcript in this terminal (Cursor / Claude)
+  am resume <chatId>    resume a session in this terminal (agent auto-detected)
   am kill               kill the dashboard's tmux session (monitored agents unaffected)
   am rebuild            rebuild the Go binary from source (requires go on PATH)
-  am restart            bounce the dashboard pane (leave wt-manager untouched)
+  am restart            bounce the dashboard
   am update             git pull + rebuild + restart
   am help               this message
 
@@ -446,13 +368,17 @@ Env vars:
   AM_CLAUDE_DIR         override the Claude Code projects dir (default: ~/.claude/projects)
   AM_CODEWHALE_DIR      override the Codewhale session store (default: ~/.codewhale/sessions)
   AM_WT_BIN             override the wt CLI path (default: ~/.claude/skills/worktrees/scripts/wt)
+  AM_USAGE_DAYS         usage window in days, default: 7
+  AM_USAGE_REFRESH_SEC  usage re-measure interval (sec), default: 60
 EOF
 }
 
 # Print a short version string. Prefers `git describe` when running
 # from a checkout; falls back to "dev".
 _describe() {
-  if [[ -d "$AM_HOME/.git" ]] && command -v git >/dev/null 2>&1; then
+  # -e, not -d: in a git worktree `.git` is a file pointing at the real
+  # gitdir, and a -d test there silently reports "dev" for every worktree build.
+  if [[ -e "$AM_HOME/.git" ]] && command -v git >/dev/null 2>&1; then
     ( cd "$AM_HOME" && git describe --tags --always --dirty 2>/dev/null ) || echo dev
   else
     echo dev
@@ -465,6 +391,7 @@ case "${1:-}" in
   detach)         cmd_detach ;;
   kill)           cmd_kill ;;
   list)           cmd_list ;;
+  usage)          cmd_usage ;;
   follow)         shift; cmd_follow "$@" ;;
   resume)         shift; cmd_resume "$@" ;;
   rebuild)        cmd_rebuild ;;

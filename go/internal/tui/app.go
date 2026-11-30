@@ -26,6 +26,7 @@ import (
 	"github.com/agent-monitor/agent-monitor/internal/proctable"
 	"github.com/agent-monitor/agent-monitor/internal/scanner"
 	"github.com/agent-monitor/agent-monitor/internal/session"
+	"github.com/agent-monitor/agent-monitor/internal/usage"
 	"github.com/agent-monitor/agent-monitor/internal/wtbridge"
 )
 
@@ -42,6 +43,12 @@ type Options struct {
 	DefaultApproval wtbridge.Approval
 	DefaultNetwork  wtbridge.Network
 	DefaultBefore   string
+
+	// UsageInterval and UsageDays drive the account/consumption summary. The
+	// summary is gathered far less often than the cards, because measuring it
+	// spawns CLI status commands and one takes seconds.
+	UsageInterval time.Duration
+	UsageDays     int
 }
 
 // uiState enumerates the dashboard's modal layers.
@@ -50,6 +57,7 @@ type uiState int
 const (
 	stateList uiState = iota
 	stateHelp
+	stateUsage
 	stateNewWt
 	stateConfirmRemove
 )
@@ -95,15 +103,23 @@ type model struct {
 	confirm    confirmBar
 	form       newWtForm
 	tombstones map[string]struct{} // cards removed via `r`, keyed by tombstoneKey
+	// shelved sessions were paused: the tab is closed and the process is
+	// gone, and the card stays PAUSED until `a` attaches it.
+	shelved map[string]struct{}
 
 	width  int
 	height int
 
 	help bool
 
-	// Tombstone for the dashboard's own wt-manager chat id; filled at
-	// every refresh from proctable.
-	wtManagerID string
+	// Account and consumption summary. It moves on its own slow timer: the
+	// Codewhale metrics pass alone takes seconds, and none of it changes on
+	// the two-second card cadence.
+	usageGatherer *usage.Gatherer
+	usageReport   usage.Report
+	usageAt       time.Time
+	usageBusy     bool
+	usageErr      string
 
 	version string
 }
@@ -116,8 +132,16 @@ type tickMsg time.Time
 // fast work).
 type scanResultMsg struct {
 	sessions    []session.Session
-	wtManagerID string
 	hiddenEmpty int
+}
+
+// usageTickMsg triggers a re-measure of the account/consumption summary, on a
+// much slower cadence than tickMsg.
+type usageTickMsg time.Time
+
+// usageResultMsg carries one completed gather back to Update.
+type usageResultMsg struct {
+	report usage.Report
 }
 
 // confirmExpireMsg clears the bottom bar.
@@ -163,11 +187,12 @@ func New(opts Options, version string) *model {
 	before.CharLimit = 300
 	before.Width = 50
 	return &model{
-		opts:    opts,
-		scanner: scn,
-		proc:    proctable.New(),
-		wt:      wtbridge.New(),
-		state:   stateList,
+		opts:          opts,
+		scanner:       scn,
+		proc:          proctable.New(),
+		wt:            wtbridge.New(),
+		usageGatherer: usage.New(usage.Options{Days: opts.UsageDays}),
+		state:         stateList,
 		form: newWtForm{
 			repo:   repo,
 			branch: branch,
@@ -183,6 +208,7 @@ func New(opts Options, version string) *model {
 			network:  opts.DefaultNetwork,
 		},
 		tombstones: map[string]struct{}{},
+		shelved:    map[string]struct{}{},
 		version:    version,
 	}
 }
@@ -203,12 +229,44 @@ func defaultAgent() wtbridge.Agent {
 // Init is bubbletea's startup hook; we kick off the first tick and
 // render before any key arrives.
 func (m *model) Init() tea.Cmd {
-	return tea.Batch(m.refreshCmd(), m.scheduleTick())
+	return tea.Batch(m.refreshCmd(), m.scheduleTick(), m.scheduleUsageTick(), m.gatherUsageCmd())
 }
 
 // scheduleTick fires the next periodic refresh.
 func (m *model) scheduleTick() tea.Cmd {
 	return tea.Tick(m.opts.RefreshInterval, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+// usageInterval is how often the account summary is re-gathered. Much slower
+// than the card tick, because the work is much heavier and the numbers barely
+// move minute to minute.
+func (m *model) usageInterval() time.Duration {
+	if m.opts.UsageInterval > 0 {
+		return m.opts.UsageInterval
+	}
+	return 60 * time.Second
+}
+
+func (m *model) scheduleUsageTick() tea.Cmd {
+	return tea.Tick(m.usageInterval(), func(t time.Time) tea.Msg { return usageTickMsg(t) })
+}
+
+// gatherUsageCmd measures all three CLIs in the background.
+//
+// At most one gather runs at a time: a second would double the subprocess load
+// for a number that is already a minute old, and the Gatherer's transcript
+// cache is not safe for concurrent use.
+func (m *model) gatherUsageCmd() tea.Cmd {
+	if m.usageGatherer == nil || m.usageBusy {
+		return nil
+	}
+	m.usageBusy = true
+	g := m.usageGatherer
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		return usageResultMsg{report: g.Gather(ctx)}
+	}
 }
 
 // refreshCmd does an in-process scan + proctable refresh and returns the result.
@@ -240,7 +298,6 @@ func (m *model) refreshCmd() tea.Cmd {
 		// happens here and not inside Refresh.
 		m.proc.BindClaudeSessions(proctable.ClaudeWorkspaceIndex(raw))
 		EnrichStartingCards(raw, m.proc)
-		var wtmID string
 		hiddenEmpty := 0
 		filtered := raw[:0]
 		seenWorktree := map[string]int{}
@@ -253,10 +310,6 @@ func (m *model) refreshCmd() tea.Cmd {
 			// it would hide the agent itself.
 			if s.ID == scanner.NoSessionID && !showEmpty && s.PID == 0 {
 				hiddenEmpty++
-				continue
-			}
-			if m.proc.IsWtManager(s.ID) {
-				wtmID = s.ID
 				continue
 			}
 			// A worktree that no longer exists has nothing to act on. Drop
@@ -291,7 +344,7 @@ func (m *model) refreshCmd() tea.Cmd {
 			}
 			filtered = append(filtered, s)
 		}
-		return scanResultMsg{sessions: filtered, wtManagerID: wtmID, hiddenEmpty: hiddenEmpty}
+		return scanResultMsg{sessions: filtered, hiddenEmpty: hiddenEmpty}
 	}
 }
 
@@ -367,7 +420,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case scanResultMsg:
 		m.sessions = msg.sessions
-		m.wtManagerID = msg.wtManagerID
 		m.hiddenEmpty = msg.hiddenEmpty
 		if m.selected >= len(m.sessions) {
 			m.selected = len(m.sessions) - 1
@@ -384,6 +436,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.scrollOffset < 0 {
 			m.scrollOffset = 0
 		}
+		return m, m.reconcileDetachedPauses()
+
+	case usageTickMsg:
+		return m, tea.Batch(m.gatherUsageCmd(), m.scheduleUsageTick())
+
+	case usageResultMsg:
+		m.usageBusy = false
+		m.usageReport = msg.report
+		m.usageAt = time.Now()
 		return m, nil
 
 	case confirmExpireMsg:
@@ -395,7 +456,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			delete(m.tombstones, msg.restore)
 			return m, tea.Batch(m.flashConfirm(msg.title, msg.subtitle), m.refreshCmd())
 		}
-		return m, m.flashConfirm(msg.title, msg.subtitle)
+		return m, tea.Batch(m.flashConfirm(msg.title, msg.subtitle), m.refreshCmd())
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -548,6 +609,59 @@ func (m *model) runRemoveCmd(label, key string, do func() error) tea.Cmd {
 //
 // A live agent keeps its card even in a deleted worktree: that is exactly
 // when you need the dashboard to reach in and kill it.
+// reconcileDetachedPauses finishes an old SIGSTOP pause. The process is
+// frozen, often with no tab, but it still holds the session lease, so
+// attach reports the agent as already open. End it and keep the card paused.
+func (m *model) reconcileDetachedPauses() tea.Cmd {
+	if m.shelved == nil {
+		m.shelved = map[string]struct{}{}
+	}
+	var release []int
+	for i := range m.sessions {
+		s := &m.sessions[i]
+		if s.ID == "" || s.ID == scanner.NoSessionID {
+			continue
+		}
+		_, shelved := m.shelved[s.ID]
+		live := m.proc.IsLive(s.ID)
+		stopped := m.proc.IsPaused(s.ID)
+		if shelved {
+			if live && !stopped {
+				delete(m.shelved, s.ID)
+				continue
+			}
+			s.State = session.StatePaused
+			s.Paused = true
+		}
+		if !stopped {
+			continue
+		}
+		pid := m.proc.PID(s.ID)
+		if pid == 0 {
+			pid = s.PID
+		}
+		if pid == 0 {
+			continue
+		}
+		if _, ok := wtbridge.SessionTTY(pid); !ok {
+			continue
+		}
+		m.shelved[s.ID] = struct{}{}
+		s.State = session.StatePaused
+		s.Paused = true
+		release = append(release, pid)
+	}
+	if len(release) == 0 {
+		return nil
+	}
+	return func() tea.Msg {
+		for _, pid := range release {
+			_ = detachAgent(pid)
+		}
+		return nil
+	}
+}
+
 func OrphanedWorktree(s session.Session, live bool) bool {
 	if live || s.WorktreeSlug == "" {
 		return false

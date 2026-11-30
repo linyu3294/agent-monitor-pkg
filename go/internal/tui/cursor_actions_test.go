@@ -270,8 +270,8 @@ func TestCursorPauseWithoutLiveProcess(t *testing.T) {
 	_, sess := cursorWorktreeSession(t, "feat-cursor-x", true)
 
 	mdl, _ := drive(t, newTestModel(sess), tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
-	if !strings.Contains(mdl.confirm.title, "no live agent process") {
-		t.Fatalf("confirm = %q, want a clear 'no live agent process' message", mdl.confirm.title)
+	if !strings.Contains(mdl.confirm.title, "already paused") {
+		t.Fatalf("confirm = %q, want an already-paused message", mdl.confirm.title)
 	}
 }
 

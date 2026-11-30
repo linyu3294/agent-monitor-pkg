@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -20,6 +21,10 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.state {
 	case stateHelp:
 		// Any key closes the help modal.
+		m.state = stateList
+		return m, nil
+	case stateUsage:
+		// Any key closes the usage modal.
 		m.state = stateList
 		return m, nil
 	case stateNewWt:
@@ -79,6 +84,11 @@ func (m *model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.state = stateHelp
 		return m, nil
+	case "u":
+		// The strip already carries the headline; `u` opens the full account
+		// and consumption detail behind it.
+		m.state = stateUsage
+		return m, nil
 	case "p":
 		m.paused = !m.paused
 		title := "auto-refresh paused"
@@ -118,8 +128,6 @@ func (m *model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleOpen()
 	case "s":
 		return m.handleSync()
-	case "enter":
-		return m.handleEnter()
 	}
 	return m, nil
 }
@@ -136,37 +144,89 @@ func (m *model) handleResume() (tea.Model, tea.Cmd) {
 		// transcript yet; there is no id any CLI could resume.
 		return m, m.flashConfirm("no session on this worktree yet", "wait for the agent to write its first turn")
 	}
-	if m.proc.IsLive(s.ID) {
+	// Idle and active agents are attached to an iTerm tab. Only a paused
+	// agent — not attached, not thinking — can be opened with `a`.
+	if m.attached(s) {
 		return m, m.flashConfirm(
-			fmt.Sprintf("session %s is already live in another terminal", short(s.ID)),
-			"focus that terminal, or press 'r' here to kill it first",
+			fmt.Sprintf("session %s is already attached in another terminal", short(s.ID)),
+			"press x to pause it, which closes that tab",
 		)
 	}
+	pid := m.proc.PID(s.ID)
+	if pid == 0 {
+		pid = s.PID
+	}
+	// The scan can still name a process pause has already killed, because
+	// auto-refresh may be paused. Only a process that is actually running
+	// has to be released before the new tab opens.
+	leftover := pid > 0 && proctable.ProcessAlive(pid)
+	delete(m.shelved, s.ID)
+	sess := *s
+	return m, m.runWtCmd(
+		fmt.Sprintf("resumed %s in new iTerm tab", short(s.ID)),
+		func() error {
+			if leftover {
+				_ = detachAgent(pid)
+				proctable.WaitUntilGone(pid, 2*time.Second)
+			}
+			return m.openResumeTab(&sess)
+		},
+	)
+}
+
+// attached reports whether `a` must refuse. A tab that is still open, or a
+// process that is still running, is not paused. A session the user already
+// paused is attachable even when the last scan still lists its process:
+// that scan stays stale while dashboard auto-refresh is paused.
+func (m *model) attached(s *session.Session) bool {
+	if s == nil {
+		return false
+	}
+	_, shelved := m.shelved[s.ID]
+	pid := m.proc.PID(s.ID)
+	if pid == 0 {
+		pid = s.PID
+	}
+	alive := pid > 0 && proctable.ProcessAlive(pid)
+	hasTTY := false
+	if alive {
+		if tty, ok := wtbridge.SessionTTY(pid); ok && tty != "" {
+			hasTTY = true
+		}
+	}
+	return attachRefused(m.proc.IsLive(s.ID), alive, shelved, hasTTY, m.proc.IsPaused(s.ID))
+}
+
+// attachRefused is the `a` gate, split out so the stale-scan cases can be
+// tested without a process table.
+//
+// scannedLive is the last snapshot. pidAlive is a fresh check of that pid.
+// shelved means this card was paused: the tab was closed, and `a` is what
+// opens it again. A dead pid is never attached, even when the snapshot
+// still says live.
+func attachRefused(scannedLive, pidAlive, shelved, hasTTY, stopped bool) bool {
+	if !scannedLive || !pidAlive || shelved {
+		return false
+	}
+	if hasTTY {
+		return true
+	}
+	return !stopped
+}
+
+func (m *model) openResumeTab(s *session.Session) error {
 	cwd := m.resolveRepoPath(s)
 	if cwd == "" {
-		return m, m.flashConfirm("can't resolve workspace path", "")
+		return fmt.Errorf("can't resolve workspace path")
 	}
-	id := s.ID
-	if s.Source == session.SourceCodewhale {
-		// `wt resume` hardcodes cursor-agent; a Codewhale card resumes
-		// through its own CLI, in the same workspace.
-		return m, m.runWtCmd(
-			fmt.Sprintf("resumed %s in new iTerm tab", short(id)),
-			func() error { return wtbridge.OpenITerm(cwd, "codewhale resume "+id) },
-		)
+	switch s.Source {
+	case session.SourceCodewhale:
+		return wtbridge.OpenITerm(cwd, "codewhale resume "+s.ID)
+	case session.SourceClaude:
+		return wtbridge.OpenITerm(cwd, "claude --resume "+s.ID)
+	default:
+		return m.wt.Resume(s.ID, cwd)
 	}
-	if s.Source == session.SourceClaude {
-		// Same reasoning: Claude Code resumes by session id, in the
-		// workspace the card points at.
-		return m, m.runWtCmd(
-			fmt.Sprintf("resumed %s in new iTerm tab", short(id)),
-			func() error { return wtbridge.OpenITerm(cwd, "claude --resume "+id) },
-		)
-	}
-	return m, m.runWtCmd(
-		fmt.Sprintf("resumed %s in new iTerm tab", short(id)),
-		func() error { return m.wt.Resume(id, cwd) },
-	)
 }
 
 // handleFocusTab brings the selected card's iTerm tab to the front.
@@ -237,47 +297,48 @@ func (m *model) handleFollow() (tea.Model, tea.Cmd) {
 	)
 }
 
-// handlePauseToggle toggles SIGSTOP/SIGCONT on the selected chat's
-// user-facing process.
+func detachAgent(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	tty, ttyOK := wtbridge.SessionTTY(pid)
+	err := proctable.ReleaseSession(pid)
+	if ttyOK && tty != "" {
+		_ = wtbridge.CloseITermTTY(tty)
+	}
+	return err
+}
+
+// handlePauseToggle stops the selected agent and closes its iTerm tab.
+// It does not resume. `a` is what attaches a paused agent.
 func (m *model) handlePauseToggle() (tea.Model, tea.Cmd) {
 	s := m.selectedSession()
 	if s == nil {
 		return m, nil
 	}
 	id := s.ID
-	// A starting card carries a pid without a bound session id, so the
-	// id-keyed toggle would report "no live process" for an agent that is
-	// plainly running.
 	pid := m.proc.PID(id)
 	if pid == 0 {
 		pid = s.PID
 	}
-	if pid == 0 {
-		return m, m.flashConfirm("no live agent process for this session", "(already exited?)")
+	live := pid > 0 && (m.proc.IsLive(id) || id == scanner.NoSessionID || m.proc.IsPaused(id) || s.Paused)
+	if id != scanner.NoSessionID {
+		live = pid > 0 && (m.proc.IsLive(id) || m.proc.IsPaused(id))
 	}
-	wasPaused := m.proc.IsPaused(id)
-	if id == scanner.NoSessionID {
-		wasPaused = s.Paused
+	if !live {
+		return m, m.flashConfirm(fmt.Sprintf("%s is already paused", short(id)), "press a to attach it in a new tab")
 	}
-	var err error
-	switch {
-	case id == scanner.NoSessionID && wasPaused:
-		err = proctable.ResumePID(pid)
-	case id == scanner.NoSessionID:
-		err = proctable.PausePID(pid)
-	default:
-		err = m.proc.TogglePause(id)
+	if id != scanner.NoSessionID {
+		if m.shelved == nil {
+			m.shelved = map[string]struct{}{}
+		}
+		m.shelved[id] = struct{}{}
 	}
-	if err != nil {
-		return m, m.flashConfirm("pause toggle failed", err.Error())
-	}
-	verb := "paused"
-	if wasPaused {
-		verb = "resumed"
-	}
-	return m, tea.Batch(
-		m.flashConfirm(fmt.Sprintf("%s %s", verb, short(id)), ""),
-		m.refreshCmd(),
+	s.State = session.StatePaused
+	s.Paused = true
+	return m, m.runWtCmd(
+		fmt.Sprintf("paused %s", short(id)),
+		func() error { return detachAgent(pid) },
 	)
 }
 
@@ -352,24 +413,6 @@ func (m *model) handleSync() (tea.Model, tea.Cmd) {
 		return m, m.flashConfirm("can't resolve the workspace for this session", s.Project)
 	}
 	return m, m.runWtCmd("synced onto base", func() error { return m.wt.Sync(repo) })
-}
-
-// handleEnter focuses the selected card in the wt-manager bottom pane
-// by sending a tmux send-keys message naming the chat id and slug.
-// Useful for "now act on this session" workflows.
-func (m *model) handleEnter() (tea.Model, tea.Cmd) {
-	s := m.selectedSession()
-	if s == nil {
-		return m, nil
-	}
-	msg := fmt.Sprintf("focus session %s", s.ID)
-	if s.WorktreeSlug != "" {
-		msg = fmt.Sprintf("focus worktree %s (session %s)", s.WorktreeSlug, s.ID)
-	}
-	if err := tmuxSendKeys(":0.1", msg); err != nil {
-		return m, m.flashConfirm("not in agent-monitor tmux session", "Enter only works inside `am`")
-	}
-	return m, m.flashConfirm("focused in wt-manager", short(s.ID))
 }
 
 // startRemove pops the y/N confirm bar for the `r` hotkey.
@@ -749,15 +792,6 @@ func short(id string) string {
 		return id
 	}
 	return id[:8]
-}
-
-// tmuxSendKeys sends a literal string + Enter to <target>. Returns an
-// error if tmux exits non-zero (most commonly: not in a tmux session).
-func tmuxSendKeys(target, text string) error {
-	if err := exec.Command("tmux", "send-keys", "-t", target, text, "Enter").Run(); err != nil {
-		return err
-	}
-	return nil
 }
 
 // Compile-time safety: ensure the session import is used (some build

@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/agent-monitor/agent-monitor/internal/proctable"
 	"github.com/agent-monitor/agent-monitor/internal/scanner"
 	"github.com/agent-monitor/agent-monitor/internal/tui"
+	"github.com/agent-monitor/agent-monitor/internal/usage"
 	"github.com/agent-monitor/agent-monitor/internal/wtbridge"
 )
 
@@ -31,6 +33,7 @@ var version = "dev"
 
 func main() {
 	listMode := flag.Bool("list", false, "print active sessions as plain text and exit")
+	usageMode := flag.Bool("usage", false, "print account and token/cost usage for all three CLIs, then exit")
 	explain := flag.String("explain", "", "explain how a Codewhale session's workspace was resolved, then exit")
 	selfTest := flag.Bool("self-test", false, "run an internal smoke test and exit")
 	profile := flag.Bool("profile", false, "run a 5-tick benchmark and exit")
@@ -43,6 +46,9 @@ func main() {
 	switch {
 	case *versionFlag:
 		fmt.Println(version)
+		return
+	case *usageMode:
+		runUsage(envInt("AM_USAGE_DAYS", 7))
 		return
 	case *explain != "":
 		runExplain(*explain)
@@ -65,6 +71,8 @@ func main() {
 		DefaultApproval: envApproval("AM_DEFAULT_APPROVAL", wtbridge.ApprovalOnRequest),
 		DefaultNetwork:  envNetwork("AM_DEFAULT_NET", wtbridge.NetworkOn),
 		DefaultBefore:   strings.TrimSpace(os.Getenv("AM_DEFAULT_BEFORE")),
+		UsageInterval:   time.Duration(envInt("AM_USAGE_REFRESH_SEC", 60)) * time.Second,
+		UsageDays:       envInt("AM_USAGE_DAYS", 7),
 	}
 	prog := tea.NewProgram(tui.New(opts, version), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := prog.Run(); err != nil {
@@ -163,6 +171,57 @@ func truncate(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
+// runUsage prints the account and consumption summary as plain text, the same
+// data the dashboard's `u` view shows. It is the scriptable form: `am usage`
+// and `agent-monitor --usage`.
+//
+// Everything printed here is read from local state. A CLI that cannot report a
+// number says so on its own line rather than leaving the reader to infer that
+// zero means free.
+func runUsage(days int) {
+	rep := usage.Gather(context.Background(), usage.Options{Days: days})
+	fmt.Printf("usage  ·  last %d days  ·  %s\n", rep.WindowDays, rep.At.Format("2006-01-02 15:04:05"))
+	for _, a := range rep.Agents {
+		fmt.Printf("\n%s  ·  %s\n", a.Label(), a.PlanLabel())
+		if a.Account != "" {
+			fmt.Printf("  account      %s\n", a.Account)
+		} else {
+			fmt.Printf("  account      (none reported)\n")
+		}
+		if a.Route != "" {
+			fmt.Printf("  route        %s\n", a.Route)
+		}
+		if a.Err != "" {
+			fmt.Printf("  error        %s\n", a.Err)
+		}
+		if a.UsageKnown {
+			fmt.Printf("  tokens       %s in · %s out · %s cache read · %s cache write\n",
+				usage.HumanTokens(a.Tokens.Input), usage.HumanTokens(a.Tokens.Output),
+				usage.HumanTokens(a.Tokens.CacheRead), usage.HumanTokens(a.Tokens.CacheWrite))
+			if a.CacheHitKnown {
+				fmt.Printf("  cache hit    %.1f%%\n", a.CacheHitPct)
+			}
+			if a.CostKnown {
+				fmt.Printf("  cost         %s (provider-reported)\n", usage.HumanCost(a.CostUSD))
+			} else if a.Billing == usage.BillingAPIKey {
+				fmt.Printf("  cost         not quoted by the provider\n")
+			}
+			for _, m := range a.Models {
+				line := fmt.Sprintf("  model        %s  %s", m.Name, usage.HumanTokens(m.Tokens.Total()))
+				if m.CostKnown {
+					line += "  " + usage.HumanCost(m.CostUSD)
+				}
+				fmt.Println(line)
+			}
+		} else {
+			fmt.Printf("  tokens       not exposed by this CLI\n")
+		}
+		for _, n := range a.Notes {
+			fmt.Printf("  note         %s\n", n)
+		}
+	}
+}
+
 func runList(idleMin, maxCards int) {
 	scn := scanner.New(scanner.Options{
 		IdleThreshold: time.Duration(idleMin) * time.Minute,
@@ -176,9 +235,6 @@ func runList(idleMin, maxCards int) {
 	fmt.Printf("%-36s  %-10s  %-7s  %-9s  %-30s  %s\n", "CHAT-ID", "SOURCE", "PID", "STATE", "PROJECT", "WORKTREE")
 	fmt.Println("------------------------------------------------------------------------------------------------------------------------")
 	for _, s := range sessions {
-		if tbl.IsWtManager(s.ID) {
-			continue
-		}
 		// Same rule as the dashboard: a removed worktree stays removed,
 		// but a live agent in one is still listed so it can be killed.
 		if tui.OrphanedWorktree(s, tbl.IsLive(s.ID)) {
@@ -207,16 +263,13 @@ func runSelfTest(idleMin, maxCards int) {
 	sessions := scn.Scan()
 	tbl.BindClaudeSessions(proctable.ClaudeWorkspaceIndex(sessions))
 	dur := time.Since(t0)
-	live, paused, wt := 0, 0, 0
+	live, paused := 0, 0
 	for _, s := range sessions {
 		if tbl.IsLive(s.ID) {
 			live++
 		}
 		if tbl.IsPaused(s.ID) {
 			paused++
-		}
-		if tbl.IsWtManager(s.ID) {
-			wt++
 		}
 		s.State = classifier.Classify(s, tbl)
 		_ = s.State
@@ -225,7 +278,6 @@ func runSelfTest(idleMin, maxCards int) {
 	fmt.Printf("  sessions:   %d (recent within %d min)\n", len(sessions), idleMin)
 	fmt.Printf("  live:       %d\n", live)
 	fmt.Printf("  paused:     %d\n", paused)
-	fmt.Printf("  wt-manager: %d\n", wt)
 }
 
 func runProfile(idleMin, maxCards int) {

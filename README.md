@@ -9,9 +9,9 @@
 
 # agent-monitor
 
-Live dashboard for every Cursor, Claude Code, and Codewhale agent session running on your machine. Single-pane TUI plus a tmux-hosted worktree-manager pane — see every agent at once, follow one live, take over a chat in a fresh iTerm tab, spin up new worktrees, all in one keystroke.
+Live dashboard for every Cursor, Claude Code, and Codewhale agent session running on your machine. One TUI shows every agent and a usage/account summary for all three — follow one live, take over a chat in a fresh iTerm tab, spin up new worktrees, all in one keystroke.
 
-**One Go binary, ~30 ms refresh ticks, fully read-only on agent runtime.** Works on macOS (Apple Silicon and Intel).
+**One Go binary, ~30 ms refresh ticks, read-only on agent runtime.** Usage and account figures come from each CLI's own local status commands and stores — no credentials are read and no provider API is called. Works on macOS (Apple Silicon and Intel).
 
 ## Install
 
@@ -47,7 +47,7 @@ Re-run `install.sh` any time — it's idempotent.
 |---|---|
 | `j` / `↓`, `k` / `↑` | next / previous card |
 | `g` / `G` | first / last |
-| `Enter` | focus selected card in the wt-manager pane |
+| `u` | usage & accounts (plan · tokens · cost for all three CLIs) |
 | `f` | follow (live transcript tail in iTerm) |
 | `a` | resume in new iTerm tab (with live-process gate) |
 | `y` | copy chat id to clipboard |
@@ -63,7 +63,6 @@ Re-run `install.sh` any time — it's idempotent.
 | `q` / `D` | detach tmux (dashboard keeps running) |
 | `Q` | kill the agent-monitor tmux session |
 | `?` | help modal |
-| `F2` / `F3`, `M-Tab` | switch panes (session-scoped, never leaks to other tmux sessions) |
 
 `n` opens a new worktree and launches the chosen CLI in the tab. When `codewhale`
 is on `PATH` the agent field defaults to it (then Claude Code, then
@@ -196,6 +195,36 @@ A card's `cmd:` row names the CLI that resumes it (`cursor-agent --resume <id>`,
 
 Once a worktree is gone its card stays gone — not just until the next restart. A card whose worktree no longer exists has nothing to act on, and tombstone hiding lives only in memory. The exception is an agent still running in a deleted worktree: it keeps its card so you can kill it.
 
+## Usage & accounts
+
+The strip above the footer is an account and consumption summary for all three
+CLIs; `u` opens the detail. It sits where the tmux worktree-manager pane used to
+be — the bottom of the window — but answers "what am I spending, on which
+account" instead of hosting an agent.
+
+It reports **which account**, **which plan**, and **what was consumed in the
+window** (`AM_USAGE_DAYS`, default 7). What each row can show is limited by what
+the CLI makes available locally:
+
+| CLI | account & plan | tokens | money |
+|---|---|---|---|
+| Codewhale | provider key in use (`codewhale auth list`) | `codewhale metrics` — input / output / cache / reasoning | **yes**, provider-reported `$` |
+| Claude Code | `claude auth status` (email, plan tier) | summed from each transcript's `message.usage`, windowed on record timestamps | no — flat rate |
+| Cursor | `cursor-agent about` (tier, email) | **not exposed** by the CLI or its transcripts | no |
+
+The three CLIs bill differently, so the panel does not pretend otherwise.
+Codewhale runs on a bring-your-own provider key and is billed **per token**, so
+its row leads with dollars. Claude Code and Cursor are **flat-rate
+subscriptions**, where the bill does not move with token count, so those rows
+lead with token volume and plan — a dollar figure there would describe a bill
+nobody receives.
+
+**Local only.** Every number comes from a CLI's own read-only status command or
+its transcript store. The panel reads no credential and calls no provider API,
+which is also why remaining quota and reset times are absent: those live only
+behind provider endpoints, and a guessed quota would be worse than a blank.
+`am usage` prints the same data without the TUI.
+
 ## Subcommands
 
 ```
@@ -203,11 +232,12 @@ am                start or attach the dashboard
 am attach         attach an existing session (error if none)
 am detach         detach current tmux client
 am list           plain-text dump (machine-readable, one SOURCE column per agent)
-am follow <id>    open dashboard with bottom pane live-tailing one transcript (Cursor / Claude Code)
-am resume <id>    open dashboard with bottom pane resuming that session (agent auto-detected)
+am usage          plan · tokens · cost per CLI (local data only)
+am follow <id>    live-tail one transcript in this terminal (Cursor / Claude Code)
+am resume <id>    resume that session in this terminal (agent auto-detected)
 am kill           kill the agent-monitor tmux session (monitored agents unaffected)
 am rebuild        rebuild the Go binary (requires go on PATH)
-am restart        bounce the dashboard pane (leave wt-manager untouched)
+am restart        bounce the dashboard
 am update         git pull + rebuild + restart
 am help           subcommand list + env vars
 ```
@@ -227,6 +257,8 @@ am help           subcommand list + env vars
 | `AM_DEFAULT_APPROVAL` | `on-request` | initial `asks:` value in the `n` modal: `on-request`, `auto`, `never`, `untrusted` |
 | `AM_DEFAULT_NET` | `on` | initial `net:` value: `off` or `on` (full access) |
 | `AM_DEFAULT_BEFORE` | unset | initial `before:` command, e.g. `aws-login bora` |
+| `AM_USAGE_DAYS` | `7` | window for the usage & accounts summary |
+| `AM_USAGE_REFRESH_SEC` | `60` | how often the usage summary is re-measured |
 
 The three `AM_DEFAULT_*` vars only decide where the `n` modal's cursor starts.
 They are still editable per launch, and the modal still shows the egress warning

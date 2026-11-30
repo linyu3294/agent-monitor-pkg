@@ -27,10 +27,10 @@ func TestClassify(t *testing.T) {
 		want session.State
 	}{
 		{
-			name: "dead process is idle even with fresh mtime",
+			name: "dead process is paused even with fresh mtime",
 			sess: session.Session{ID: "a", Mtime: now, LastRole: session.RoleAssistant},
 			view: dead,
-			want: session.StateIdle,
+			want: session.StatePaused,
 		},
 		{
 			name: "paused trumps role",
@@ -91,10 +91,10 @@ func TestClassify(t *testing.T) {
 			want: session.StateIdle,
 		},
 		{
-			name: "stale codewhale with no live fd is still idle",
+			name: "stale codewhale with no live fd is paused",
 			sess: session.Session{ID: "a", Source: session.SourceCodewhale, Mtime: now - 600, LastRole: session.RoleAssistant, LastTool: "bash"},
 			view: dead,
-			want: session.StateIdle,
+			want: session.StatePaused,
 		},
 		// Claude Code writes the tool call before the tool runs and the
 		// result when it finishes, so the same rule applies: a live
@@ -112,10 +112,10 @@ func TestClassify(t *testing.T) {
 			want: session.StateIdle,
 		},
 		{
-			name: "stale claude with no live pid is idle",
+			name: "stale claude with no live pid is paused",
 			sess: session.Session{ID: "a", Source: session.SourceClaude, Mtime: now - 600, LastRole: session.RoleAssistant, LastTool: "Bash"},
 			view: dead,
-			want: session.StateIdle,
+			want: session.StatePaused,
 		},
 		// Cursor keeps the clock rule: its pids idle without recording.
 		{
